@@ -189,7 +189,7 @@ impl Agent {
     /// truncated context from scratch instead of continuing from a stale upstream
     /// conversation.
     pub fn rewind_to_message(&mut self, message_index: usize) -> Result<usize, String> {
-        let targets = self.session.rewind_target_stored_indices();
+        let targets = self.session.rewind_targets();
         let message_count = targets.len();
         if message_index == 0 || message_index > message_count {
             return Err(format!(
@@ -197,7 +197,7 @@ impl Agent {
                 message_index, message_count
             ));
         }
-        let stored_len = targets[message_index - 1] + 1;
+        let target = targets[message_index - 1];
 
         let removed = message_count - message_index;
         self.rewind_undo_snapshot = Some(RewindUndoSnapshot {
@@ -206,7 +206,7 @@ impl Agent {
             session_provider_session_id: self.session.provider_session_id.clone(),
             visible_message_count: message_count,
         });
-        self.session.truncate_messages(stored_len);
+        self.session.truncate_to_rewind_target(target);
         self.session.updated_at = chrono::Utc::now();
         self.provider_session_id = None;
         self.session.provider_session_id = None;

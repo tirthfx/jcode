@@ -1583,3 +1583,87 @@ async fn stranded_tool_use_stop_continues_instead_of_ending_the_turn() {
         "the recovered turn must deliver the model's real completion, got {text:?}"
     );
 }
+
+/// Issue #688 (follow-up to #432), remote/client-server path: the server-side
+/// authoritative rewind must land on the numbered transcript entry, and a
+/// second `Rewind` request after `RewindUndo` must honour its own index.
+///
+/// `Request::Rewind` / `Request::RewindUndo` are thin wrappers over these two
+/// agent methods (server/client_lifecycle.rs), so pinning them covers the
+/// remote path's truncation semantics.
+#[tokio::test]
+async fn agent_rewind_lands_on_the_numbered_entry_and_honours_a_second_target() {
+    let provider: Arc<dyn Provider> = Arc::new(NativeAutoCompactionProvider);
+    let registry = Registry::new(provider.clone()).await;
+    let _guard = crate::storage::lock_test_env();
+    let mut agent = Agent::new(provider, registry);
+    agent.session.replace_messages(Vec::new());
+
+    for turn in 1..=3 {
+        agent.session.add_message(
+            crate::message::Role::User,
+            vec![ContentBlock::Text {
+                text: format!("prompt-{turn}"),
+                cache_control: None,
+            }],
+        );
+        // One stored assistant message rendering as two numbered entries.
+        agent.session.add_message(
+            crate::message::Role::Assistant,
+            vec![
+                ContentBlock::Text {
+                    text: format!("before-tool-{turn}"),
+                    cache_control: None,
+                },
+                ContentBlock::ToolUse {
+                    id: format!("t{turn}"),
+                    name: "bash".to_string(),
+                    input: serde_json::json!({}),
+                    thought_signature: None,
+                },
+                ContentBlock::ToolResult {
+                    tool_use_id: format!("t{turn}"),
+                    content: "tool output".to_string(),
+                    is_error: None,
+                },
+                ContentBlock::Text {
+                    text: format!("after-tool-{turn}"),
+                    cache_control: None,
+                },
+            ],
+        );
+    }
+
+    fn numbered(agent: &Agent) -> Vec<String> {
+        crate::session::render_messages(&agent.session)
+            .into_iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .map(|m| m.content)
+            .collect()
+    }
+
+    let full = numbered(&agent);
+    assert_eq!(full.len(), 9);
+
+    // Entry 4 is the text *before* turn 2's tool call: rewinding there must not
+    // keep entry 5, which is backed by the same stored message.
+    let removed = agent.rewind_to_message(4).expect("rewind 4");
+    assert_eq!(removed, 5);
+    assert_eq!(numbered(&agent), full[..4]);
+
+    let restored = agent.undo_rewind().expect("undo");
+    assert_eq!(restored, 5);
+    assert_eq!(numbered(&agent), full);
+
+    // Second rewind with a different, larger index must not reuse the first cut.
+    let removed = agent.rewind_to_message(8).expect("rewind 8");
+    assert_eq!(removed, 1);
+    assert_eq!(
+        numbered(&agent),
+        full[..8],
+        "the second rewind must honour its own index"
+    );
+
+    agent.undo_rewind().expect("undo again");
+    assert_eq!(numbered(&agent), full);
+}

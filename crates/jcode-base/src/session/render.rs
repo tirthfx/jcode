@@ -400,6 +400,7 @@ pub fn render_messages_and_images_with_compacted_history(
             tool_calls: Vec::new(),
             tool_data: None,
             stored_index: None,
+            stored_block_len: None,
         });
     }
 
@@ -427,6 +428,7 @@ pub fn render_messages_and_images_with_compacted_history(
                 tool_calls: Vec::new(),
                 tool_data: None,
                 stored_index: Some(stored_index),
+                stored_block_len: Some(msg.content.len()),
             });
             continue;
         }
@@ -445,8 +447,15 @@ pub fn render_messages_and_images_with_compacted_history(
         // screenshot). Their user-prompt ordinal is only known once we know the
         // message actually renders a user prompt, so patch them afterwards.
         let mut pending_prompt_image_indices: Vec<usize> = Vec::new();
+        // One past the last content block that contributed text/reasoning to
+        // the entry currently being accumulated. It is the truncation boundary
+        // for an entry flushed at an inline tool result: keeping more would
+        // retain the tool card (and the message's later text entries) that
+        // `/rewind` to this entry is supposed to remove, and would leave a
+        // `tool_use` with no `tool_result` in the provider payload (#688).
+        let mut entry_block_end = 0usize;
 
-        for block in &msg.content {
+        for (block_idx, block) in msg.content.iter().enumerate() {
             match block {
                 ContentBlock::Text { text: t, .. } => {
                     // The `[Attached image associated with the preceding tool
@@ -466,6 +475,7 @@ pub fn render_messages_and_images_with_compacted_history(
                         continue;
                     }
                     text.push_str(t);
+                    entry_block_end = block_idx + 1;
                 }
                 ContentBlock::ToolUse {
                     id,
@@ -501,6 +511,7 @@ pub fn render_messages_and_images_with_compacted_history(
                             tool_calls: tool_calls.clone(),
                             tool_data: None,
                             stored_index: Some(stored_index),
+                            stored_block_len: Some(entry_block_end),
                         });
                     }
 
@@ -521,10 +532,12 @@ pub fn render_messages_and_images_with_compacted_history(
                         tool_calls: Vec::new(),
                         tool_data,
                         stored_index: Some(stored_index),
+                        stored_block_len: Some(block_idx + 1),
                     });
                 }
                 ContentBlock::Reasoning { text: t } | ContentBlock::ReasoningTrace { text: t } => {
                     reasoning.push_str(&format_reasoning_markup(t));
+                    entry_block_end = block_idx + 1;
                 }
                 ContentBlock::AnthropicThinking { .. } | ContentBlock::OpenAIReasoning { .. } => {}
                 ContentBlock::Image { media_type, data } => {
@@ -563,6 +576,9 @@ pub fn render_messages_and_images_with_compacted_history(
                 tool_calls,
                 tool_data: None,
                 stored_index: Some(stored_index),
+                // Trailing entry of the message: keeping it means keeping the
+                // whole stored message.
+                stored_block_len: Some(msg.content.len()),
             });
         } else if !pending_prompt_image_indices.is_empty() {
             // The message carried images but produced no rendered user prompt;

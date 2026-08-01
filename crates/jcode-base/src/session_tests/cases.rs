@@ -2369,14 +2369,106 @@ fn test_rewind_targets_match_rendered_transcript_numbering() {
     );
 }
 
+/// Issue #688: rewind targets must address the *rendered* transcript entry,
+/// not just the stored message it came from.
+///
+/// #432 made the numbered `/rewind` list and the rewind executor agree on
+/// which entries are numbered, but both still mapped an entry to a whole
+/// stored message. An assistant turn whose text is split around an inline tool
+/// result renders as two numbered entries backed by one stored message, so:
+///   * `/rewind` at the first of the two kept the second as well (the reported
+///     off-by-one), and
+///   * two different N produced byte-identical transcripts, which is what the
+///     reporter saw as "the second `/rewind N` ignores the new N and lands on
+///     the first rewind's target".
+/// `rewind_targets()` therefore carries a per-entry content-block boundary.
+#[test]
+fn test_rewind_target_addresses_the_rendered_entry_not_the_stored_message() {
+    let mut session = Session::create_with_id(
+        "session_rewind_split_turn".to_string(),
+        None,
+        Some("rewind split turn".to_string()),
+    );
+    session.replace_messages(Vec::new());
+    session.add_message(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "prompt-1".to_string(),
+            cache_control: None,
+        }],
+    );
+    // One stored assistant message, two numbered transcript entries.
+    session.add_message(
+        Role::Assistant,
+        vec![
+            ContentBlock::Text {
+                text: "before-tool".to_string(),
+                cache_control: None,
+            },
+            ContentBlock::ToolUse {
+                id: "t1".to_string(),
+                name: "bash".to_string(),
+                input: serde_json::json!({}),
+                thought_signature: None,
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "t1".to_string(),
+                content: "tool output".to_string(),
+                is_error: None,
+            },
+            ContentBlock::Text {
+                text: "after-tool".to_string(),
+                cache_control: None,
+            },
+        ],
+    );
+
+    let numbered = |session: &Session| -> Vec<String> {
+        render_messages(session)
+            .into_iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .map(|m| m.content)
+            .collect()
+    };
+    assert_eq!(numbered(&session), ["prompt-1", "before-tool", "after-tool"]);
+
+    let targets = session.rewind_targets();
+    assert_eq!(targets.len(), 3);
+    // Entries 2 and 3 share a stored message but must not share a cut.
+    assert_eq!(targets[1].stored_index, targets[2].stored_index);
+    assert_ne!(targets[1].block_len, targets[2].block_len);
+
+    let mut at_entry_2 = session.clone();
+    at_entry_2.truncate_to_rewind_target(targets[1]);
+    assert_eq!(
+        numbered(&at_entry_2),
+        ["prompt-1", "before-tool"],
+        "rewinding to entry 2 must drop entry 3, which shares its stored message"
+    );
+    assert!(
+        !at_entry_2
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. })),
+        "cutting before the tool call must not leave a dangling tool_use"
+    );
+
+    let mut at_entry_3 = session.clone();
+    at_entry_3.truncate_to_rewind_target(targets[2]);
+    assert_eq!(numbered(&at_entry_3), ["prompt-1", "before-tool", "after-tool"]);
+}
+
 /// Issue #688: `/rewind N` after an undo must honour the new N, not repeat the
 /// previous rewind's target.
 ///
 /// The reporter described the second `/rewind N` in a session ignoring its
 /// argument and landing wherever the first one did. #432 covered the *first*
-/// rewind's numbering; nothing covered rewind -> undo -> rewind, which is the
-/// sequence that loses transcript if the target list is computed once and
-/// reused. Drive the real agent-side operations so the whole cycle is pinned.
+/// rewind's numbering; nothing covered rewind -> undo -> rewind. The command
+/// dispatcher and remote agent paths are pinned in
+/// `jcode-tui`'s `test_second_rewind_after_undo_honours_the_new_target` and
+/// `jcode-app-core`'s agent rewind tests; this pins the Session primitives
+/// those paths are built on.
 #[test]
 fn test_rewind_after_undo_uses_the_new_target_not_the_previous_one() {
     let mut session = Session::create_with_id(
@@ -2414,8 +2506,8 @@ fn test_rewind_after_undo_uses_the_new_target_not_the_previous_one() {
     let before_rewind = session.messages.clone();
 
     // First rewind: to entry 4 ("answer-2").
-    let targets = session.rewind_target_stored_indices();
-    session.truncate_messages(targets[4 - 1] + 1);
+    let targets = session.rewind_targets();
+    session.truncate_to_rewind_target(targets[4 - 1]);
     assert_eq!(numbered(&session).len(), 4);
     assert_eq!(numbered(&session).last().unwrap(), "answer-2");
 
@@ -2429,13 +2521,13 @@ fn test_rewind_after_undo_uses_the_new_target_not_the_previous_one() {
 
     // Second rewind to a *different, larger* N. The bug report says this lands
     // back on the first rewind's target; it must honour 11.
-    let targets = session.rewind_target_stored_indices();
+    let targets = session.rewind_targets();
     assert_eq!(
         targets.len(),
         12,
         "targets must be recomputed against the restored transcript"
     );
-    session.truncate_messages(targets[11 - 1] + 1);
+    session.truncate_to_rewind_target(targets[11 - 1]);
 
     let after = numbered(&session);
     assert_eq!(

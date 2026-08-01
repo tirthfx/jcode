@@ -2020,7 +2020,7 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
 
     if let Some(num_str) = trimmed.strip_prefix("/rewind ") {
         let num_str = num_str.trim();
-        let targets = app.session.rewind_target_stored_indices();
+        let targets = app.session.rewind_targets();
         let visible_count = targets.len();
         match num_str.parse::<usize>() {
             Ok(n) if n > 0 && n <= visible_count => {
@@ -2031,7 +2031,7 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
                     session_provider_session_id: app.session.provider_session_id.clone(),
                     visible_message_count: visible_count,
                 });
-                app.session.truncate_messages(targets[n - 1] + 1);
+                app.session.truncate_to_rewind_target(targets[n - 1]);
                 let provider_messages = app.session.messages_for_provider_uncached();
                 app.replace_provider_messages(provider_messages);
                 app.session.updated_at = chrono::Utc::now();

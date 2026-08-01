@@ -1292,3 +1292,183 @@ fn test_side_pane_scroll_by_clamps_to_rendered_extent() {
     assert!(app.side_pane_scroll_by(-3));
     assert_eq!(app.diff_pane_scroll, 7);
 }
+
+/// Issue #688 (follow-up to #432): `/rewind N` must land on the transcript
+/// entry the user numbered, driven through the real `/rewind` command path.
+///
+/// #432 aligned the numbered `/rewind` list with the *rendered* transcript but
+/// still executed the cut at whole-stored-message granularity. An assistant
+/// turn whose text is split around an inline tool result renders as two
+/// numbered entries backed by one stored message, so both entries truncated to
+/// the same point: `/rewind 4` kept entry 5 (the reported off-by-one), and a
+/// later `/rewind 5` reproduced `/rewind 4`'s transcript exactly (the reported
+/// "second rewind ignores the new N").
+#[test]
+fn test_rewind_lands_on_the_numbered_entry_when_a_turn_splits_around_a_tool_result() {
+    use crate::message::ContentBlock;
+    let mut app = create_test_app();
+    app.session.replace_messages(Vec::new());
+
+    app.session.add_message(
+        Role::User,
+        vec![ContentBlock::Text { text: "prompt-1".into(), cache_control: None }],
+    );
+    app.session.add_message(
+        Role::Assistant,
+        vec![ContentBlock::Text { text: "answer-1".into(), cache_control: None }],
+    );
+    app.session.add_message(
+        Role::User,
+        vec![ContentBlock::Text { text: "prompt-2".into(), cache_control: None }],
+    );
+    // One stored assistant message rendering as two numbered entries.
+    app.session.add_message(
+        Role::Assistant,
+        vec![
+            ContentBlock::Text { text: "before-tool".into(), cache_control: None },
+            ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({}),
+                thought_signature: None,
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "tool output".into(),
+                is_error: None,
+            },
+            ContentBlock::Text { text: "after-tool".into(), cache_control: None },
+        ],
+    );
+    app.session.add_message(
+        Role::User,
+        vec![ContentBlock::Text { text: "prompt-3".into(), cache_control: None }],
+    );
+    app.session.add_message(
+        Role::Assistant,
+        vec![ContentBlock::Text { text: "answer-3".into(), cache_control: None }],
+    );
+
+    let numbered = |app: &crate::tui::app::App| -> Vec<String> {
+        crate::session::render_messages(&app.session)
+            .into_iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .map(|m| m.content)
+            .collect()
+    };
+
+    let full = numbered(&app);
+    assert_eq!(
+        full,
+        [
+            "prompt-1",
+            "answer-1",
+            "prompt-2",
+            "before-tool",
+            "after-tool",
+            "prompt-3",
+            "answer-3"
+        ]
+    );
+
+    // Every numbered target must truncate to exactly that many entries, and
+    // the surviving transcript must be the numbered list's own prefix.
+    let snapshot = app.session.messages.clone();
+    for n in 1..=full.len() {
+        app.session.replace_messages(snapshot.clone());
+        app.input = format!("/rewind {n}");
+        app.submit_input();
+        assert_eq!(
+            numbered(&app),
+            full[..n],
+            "/rewind {n} must land on entry {n}"
+        );
+    }
+
+    // Truncating mid-message must not leave a tool_use with no tool_result in
+    // the provider payload.
+    app.session.replace_messages(snapshot.clone());
+    app.input = "/rewind 4".to_string();
+    app.submit_input();
+    let dangling_tool_use = app
+        .session
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+    assert!(
+        !dangling_tool_use,
+        "cutting before the tool call must drop the tool_use block"
+    );
+}
+
+/// Issue #688: the second `/rewind N` in a session must honour its own N, even
+/// when the first rewind's target lives inside a turn that renders as several
+/// numbered entries. Driven through the real command dispatcher, including the
+/// `/rewind undo` in between.
+#[test]
+fn test_second_rewind_after_undo_honours_the_new_target() {
+    use crate::message::ContentBlock;
+    let mut app = create_test_app();
+    app.session.replace_messages(Vec::new());
+
+    for turn in 1..=3 {
+        app.session.add_message(
+            Role::User,
+            vec![ContentBlock::Text { text: format!("prompt-{turn}"), cache_control: None }],
+        );
+        app.session.add_message(
+            Role::Assistant,
+            vec![
+                ContentBlock::Text { text: format!("before-tool-{turn}"), cache_control: None },
+                ContentBlock::ToolUse {
+                    id: format!("t{turn}"),
+                    name: "bash".into(),
+                    input: serde_json::json!({}),
+                    thought_signature: None,
+                },
+                ContentBlock::ToolResult {
+                    tool_use_id: format!("t{turn}"),
+                    content: "tool output".into(),
+                    is_error: None,
+                },
+                ContentBlock::Text { text: format!("after-tool-{turn}"), cache_control: None },
+            ],
+        );
+    }
+
+    let numbered = |app: &crate::tui::app::App| -> Vec<String> {
+        crate::session::render_messages(&app.session)
+            .into_iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .map(|m| m.content)
+            .collect()
+    };
+
+    let full = numbered(&app);
+    assert_eq!(full.len(), 9);
+
+    // First rewind: entry 4, the text *before* turn 2's tool call.
+    app.input = "/rewind 4".to_string();
+    app.submit_input();
+    assert_eq!(numbered(&app), full[..4]);
+
+    app.input = "/rewind undo".to_string();
+    app.submit_input();
+    assert_eq!(numbered(&app), full, "undo must restore the full transcript");
+
+    // Second rewind, different and larger N: it must not reuse the first cut.
+    app.input = "/rewind 8".to_string();
+    app.submit_input();
+    assert_eq!(
+        numbered(&app),
+        full[..8],
+        "the second /rewind must honour its own N"
+    );
+
+    // And undo still restores everything after the second rewind.
+    app.input = "/rewind undo".to_string();
+    app.submit_input();
+    assert_eq!(numbered(&app), full);
+}
+

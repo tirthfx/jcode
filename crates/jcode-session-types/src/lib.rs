@@ -58,6 +58,18 @@ pub struct RenderedMessage {
     /// transcript (issue #432).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_index: Option<usize>,
+    /// How many leading content blocks of `stored_index`'s stored message have
+    /// to be kept for the transcript to end exactly at this rendered entry.
+    ///
+    /// One stored message can render as several numbered transcript entries
+    /// (assistant text split around an inline tool result). Truncating at
+    /// whole-stored-message granularity therefore makes several distinct
+    /// `/rewind N` values collapse onto the same cut, and makes a cut at an
+    /// early entry keep the later entries of the same message (issue #688).
+    /// Recording the block boundary per entry lets the rewind land on the
+    /// entry the user actually numbered. `None` for synthetic UI-only messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_block_len: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

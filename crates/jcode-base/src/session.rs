@@ -70,6 +70,17 @@ pub(crate) use storage_paths::session_path_in_dir;
 use storage_paths::{estimate_json_bytes, persist_vector_mode_label};
 pub use storage_paths::{session_exists, session_journal_path, session_path};
 
+/// Where a `/rewind N` cut lands in the stored transcript.
+///
+/// `block_len` is how many leading content blocks of `stored_index`'s message
+/// to keep; it equals that message's block count for every target that is the
+/// message's last rendered entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RewindTarget {
+    pub stored_index: usize,
+    pub block_len: usize,
+}
+
 fn stored_messages_to_messages(messages: &[StoredMessage]) -> Vec<Message> {
     messages.iter().map(StoredMessage::to_message).collect()
 }
@@ -1345,19 +1356,63 @@ request in this new forked session, using the inherited conversation only as con
     /// with the numbers `/rewind` prints.
     ///
     /// A single stored message can produce multiple transcript entries (text
-    /// split around a tool result); each entry keeps its own number and maps
-    /// to the same stored index so numbering matches the visible list exactly.
+    /// split around a tool result), so several entries can share a stored
+    /// index. Prefer [`Self::rewind_targets`], which also carries the
+    /// content-block boundary needed to cut between them (issue #688).
     pub fn rewind_target_stored_indices(&self) -> Vec<usize> {
-        render_messages(self)
+        self.rewind_targets()
             .into_iter()
-            .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
-            .filter_map(|message| message.stored_index)
+            .map(|target| target.stored_index)
             .collect()
     }
 
-    /// Number of `/rewind` targets (see [`Self::rewind_target_stored_indices`]).
+    /// `/rewind` targets in display order, each carrying the exact truncation
+    /// point (stored message plus how many of its content blocks to keep).
+    ///
+    /// A single stored message can render as several numbered transcript
+    /// entries (assistant text split around an inline tool result). Mapping
+    /// every such entry to the whole stored message made distinct `/rewind N`
+    /// values collapse onto one cut and made a cut at an early entry keep the
+    /// entries after it (issue #688), so each target keeps its own block
+    /// boundary.
+    pub fn rewind_targets(&self) -> Vec<RewindTarget> {
+        render_messages(self)
+            .into_iter()
+            .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
+            .filter_map(|message| {
+                Some(RewindTarget {
+                    stored_index: message.stored_index?,
+                    block_len: message.stored_block_len?,
+                })
+            })
+            .collect()
+    }
+
+    /// Number of `/rewind` targets (see [`Self::rewind_targets`]).
     pub fn rewind_target_count(&self) -> usize {
-        self.rewind_target_stored_indices().len()
+        self.rewind_targets().len()
+    }
+
+    /// Truncate the transcript so it ends exactly at `target`.
+    ///
+    /// Drops every stored message after the target's and, when the target is
+    /// only part of its stored message, the trailing content blocks that render
+    /// after it. A message left with no content blocks is dropped entirely so
+    /// the transcript never ends on an empty turn.
+    pub fn truncate_to_rewind_target(&mut self, target: RewindTarget) {
+        self.truncate_messages(target.stored_index + 1);
+        let Some(message) = self.messages.get_mut(target.stored_index) else {
+            return;
+        };
+        if target.block_len >= message.content.len() {
+            return;
+        }
+        message.content.truncate(target.block_len);
+        if message.content.is_empty() {
+            self.messages.truncate(target.stored_index);
+        }
+        self.mark_memory_profile_dirty();
+        self.mark_messages_full_dirty();
     }
 
     /// Record a memory injection event for replay visualization
